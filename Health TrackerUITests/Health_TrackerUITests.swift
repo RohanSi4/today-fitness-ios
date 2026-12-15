@@ -123,6 +123,11 @@ final class Health_TrackerUITests: XCTestCase {
         stretches.tap()
 
         XCTAssertTrue(app.navigationBars["Run stretches"].waitForExistence(timeout: Self.uiTimeout))
+        // The sheet opens on Post-run once today's run is logged, which depends
+        // on the mock data and the time of day. Choose the routine explicitly.
+        let preRun = app.segmentedControls.buttons["Pre-run"]
+        XCTAssertTrue(preRun.waitForExistence(timeout: Self.uiTimeout))
+        preRun.tap()
         let firstCard = app.buttons
             .matching(NSPredicate(format: "label BEGINSWITH %@", "Butt kickers"))
             .firstMatch

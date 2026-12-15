@@ -145,7 +145,7 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             build
 
-      # Runs both bundles: 206 swift-testing unit tests and 11 XCUITest cases,
+      # Runs both bundles (swift-testing unit tests and XCUITest cases),
       # minus ScreenshotWalkthrough. That bundle is a screenshot harness, not an
       # assertion suite: its own header says it is kept out of the normal run.
       # It also depends on locally seeded state (tools/seed-active-workout.sh),
