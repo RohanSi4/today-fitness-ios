@@ -15,6 +15,7 @@ struct TodayView: View {
         WeeklyTrainingBuilder.build(
             plan: planService.plan,
             runs: runService.workouts,
+            crossTraining: runService.crossTraining,
             lifts: store.workouts
         )
         .withSchedule(

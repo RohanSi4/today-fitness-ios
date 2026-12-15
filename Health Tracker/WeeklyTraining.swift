@@ -16,10 +16,54 @@ struct RunningWorkoutSummary: Codable, Equatable, Identifiable {
     }
 }
 
+struct TrainingWorkouts: Sendable {
+    var runs: [RunningWorkoutSummary] = []
+    var crossTraining: [CrossTrainingWorkout] = []
+
+    /// Apple Watch and another recorder can both write the same ride. Prefer
+    /// the more complete recording, without discarding a second trip that day.
+    func deduplicated() -> TrainingWorkouts {
+        var distinct = TrainingWorkouts()
+        for run in runs.sorted(by: { $0.duration > $1.duration }) {
+            if !distinct.runs.contains(where: {
+                Self.sameRecording(run.startedAt, run.endedAt, $0.startedAt, $0.endedAt)
+            }) {
+                distinct.runs.append(run)
+            }
+        }
+        let byCoverage = crossTraining.sorted { lhs, rhs in
+            if (lhs.meters == nil) != (rhs.meters == nil) { return lhs.meters != nil }
+            return lhs.duration > rhs.duration
+        }
+        for workout in byCoverage {
+            if !distinct.crossTraining.contains(where: {
+                $0.sport == workout.sport &&
+                    Self.sameRecording(workout.startedAt, workout.endedAt, $0.startedAt, $0.endedAt)
+            }) {
+                distinct.crossTraining.append(workout)
+            }
+        }
+        return distinct
+    }
+
+    private static func sameRecording(_ start: Date, _ end: Date, _ otherStart: Date, _ otherEnd: Date) -> Bool {
+        let overlap = min(end, otherEnd).timeIntervalSince(max(start, otherStart))
+        let longest = max(end.timeIntervalSince(start), otherEnd.timeIntervalSince(otherStart))
+        return longest > 0 && overlap >= longest * 0.8
+    }
+}
+
 protocol RunningWorkoutProviding: Sendable {
     var isHealthDataAvailable: Bool { get }
     func requestWorkoutAuthorization() async throws
     func fetchRunningWorkouts(start: Date, end: Date) async throws -> [RunningWorkoutSummary]
+    func fetchTrainingWorkouts(start: Date, end: Date) async throws -> TrainingWorkouts
+}
+
+extension RunningWorkoutProviding {
+    func fetchTrainingWorkouts(start: Date, end: Date) async throws -> TrainingWorkouts {
+        try await TrainingWorkouts(runs: fetchRunningWorkouts(start: start, end: end))
+    }
 }
 
 @MainActor
@@ -27,6 +71,7 @@ final class RunningWorkoutService: ObservableObject {
     static let shared = RunningWorkoutService()
 
     @Published private(set) var workouts: [RunningWorkoutSummary] = []
+    @Published private(set) var crossTraining: [CrossTrainingWorkout] = []
     @Published private(set) var lastUpdated: Date?
 
     /// True when the last read of Apple Health failed or was refused.
@@ -40,6 +85,7 @@ final class RunningWorkoutService: ObservableObject {
     @Published private(set) var lastReadFailed = false
 
     private let healthStore: any RunningWorkoutProviding
+    private var refreshGeneration = 0
 
     init(healthStore: any RunningWorkoutProviding = HealthKitManager.shared) {
         self.healthStore = healthStore
@@ -72,16 +118,23 @@ final class RunningWorkoutService: ObservableObject {
         if PostRunReviewFixture.isEnabled { return }
 #endif
         guard healthStore.isHealthDataAvailable else { return }
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
         let calendar = Calendar.current
         let startOfToday = calendar.startOfDay(for: .now)
         let start = calendar.date(byAdding: .day, value: -14, to: startOfToday) ?? startOfToday
         let end = Date().addingTimeInterval(60)
         do {
-            let fetched = try await healthStore.fetchRunningWorkouts(start: start, end: end)
-            workouts = fetched.sorted { $0.startedAt > $1.startedAt }
+            let fetched = try await healthStore.fetchTrainingWorkouts(start: start, end: end).deduplicated()
+            // An earlier foreground query can finish after the observer has
+            // already delivered a newly recorded session.
+            guard generation == refreshGeneration else { return }
+            workouts = fetched.runs.sorted { $0.startedAt > $1.startedAt }
+            crossTraining = fetched.crossTraining.sorted { $0.startedAt > $1.startedAt }
             lastUpdated = .now
             lastReadFailed = false
         } catch {
+            guard generation == refreshGeneration else { return }
             // The list is deliberately left alone. Stale runs beat blank ones,
             // and the flag is what tells the week not to claim a zero.
             lastReadFailed = true
@@ -107,6 +160,15 @@ struct WeeklyDaySnapshot: Identifiable, Equatable {
     let run: RunningWorkoutSummary?
     let lift: WorkoutSession?
     let extraLift: WorkoutSession?
+
+    var plannedSwim: CrossTrainingPlan?
+    var plannedBike: CrossTrainingPlan?
+    var swim: CrossTrainingWorkout?
+    var bike: CrossTrainingWorkout?
+    var runIsOptional = false
+    var liftIsOptional = false
+    var plannedRunMinutes: Int?
+    var runWithoutDistance = false
 
     /// The coach's own one-line summary for the day, e.g. "14 mile long run".
     /// Defaulted so the PostRunDashboard fixture and tests keep compiling.
@@ -148,10 +210,17 @@ struct WeeklyDaySnapshot: Identifiable, Equatable {
     static let keyDayCompletion = 0.60
 
     var id: String { dateKey }
+    var hasRun: Bool { plannedRunMiles != nil || runWithoutDistance }
     var runCompleted: Bool {
-        guard let plannedRunMiles else { return false }
+        guard hasRun, let run else { return false }
         let fraction = isKeyDay ? Self.keyDayCompletion : Self.easyDayCompletion
-        return (run?.miles ?? 0) >= max(0.5, plannedRunMiles * fraction)
+        if let plannedRunMiles {
+            return run.miles >= max(0.5, plannedRunMiles * fraction)
+        }
+        if let plannedRunMinutes {
+            return run.duration >= Double(plannedRunMinutes * 60) * fraction
+        }
+        return true
     }
     /// Whether there is anything worth opening the row for.
     var hasCoachDetail: Bool {
@@ -159,10 +228,23 @@ struct WeeklyDaySnapshot: Identifiable, Equatable {
     }
 
     var liftCompleted: Bool { plannedLift != nil && lift != nil }
+    var swimCompleted: Bool { plannedSwim?.isComplete(swim) == true }
+    var bikeCompleted: Bool { plannedBike?.isComplete(bike) == true }
+    var hasRequiredWork: Bool {
+        (hasRun && !runIsOptional) || (plannedLift != nil && !liftIsOptional)
+            || plannedSwim?.isOptional == false || plannedBike?.isOptional == false
+    }
+    var hasActivity: Bool {
+        run != nil || lift != nil || extraLift != nil || swim != nil || bike != nil
+    }
     var isFullyComplete: Bool {
-        let planned = plannedRunMiles != nil || plannedLift != nil
-        guard planned else { return false }
-        return (plannedRunMiles == nil || runCompleted) && (plannedLift == nil || liftCompleted)
+        if !hasRequiredWork {
+            return runCompleted || liftCompleted || swimCompleted || bikeCompleted
+        }
+        return (!hasRun || runIsOptional || runCompleted)
+            && (plannedLift == nil || liftIsOptional || liftCompleted)
+            && (plannedSwim?.isOptional != false || swimCompleted)
+            && (plannedBike?.isOptional != false || bikeCompleted)
     }
 }
 
@@ -172,7 +254,7 @@ struct WeeklyTrainingSnapshot: Equatable {
     let prescribedMiles: Double
     let days: [WeeklyDaySnapshot]
 
-    private var inWeekDays: [WeeklyDaySnapshot] {
+    var inWeekDays: [WeeklyDaySnapshot] {
         days.filter { $0.date >= startDate && $0.date <= endDate }
     }
 
@@ -181,6 +263,8 @@ struct WeeklyTrainingSnapshot: Equatable {
     }
 
     var completedRuns: Int { inWeekDays.compactMap(\.run).count }
+    var completedSwims: Int { inWeekDays.compactMap(\.swim).count }
+    var completedRides: Int { inWeekDays.compactMap(\.bike).count }
 
     var completedLifts: Int {
         inWeekDays.reduce(0) { total, day in
@@ -222,8 +306,11 @@ extension WeeklyTrainingSnapshot {
         let decorated = days.map { day -> WeeklyDaySnapshot in
             var copy = day
             copy.fit = TrainingWindowPlanner.fit(
-                plannedRunMiles: day.plannedRunMiles,
-                plannedLift: day.plannedLift,
+                plannedRunMiles: day.runIsOptional || day.runCompleted ? nil : day.plannedRunMiles,
+                plannedLift: day.liftIsOptional || day.liftCompleted ? nil : day.plannedLift,
+                swimMinutes: day.plannedSwim?.isOptional == false && !day.swimCompleted ? day.plannedSwim?.minutes : nil,
+                bikeMinutes: day.plannedBike?.isOptional == false && !day.bikeCompleted ? day.plannedBike?.minutes : nil,
+                runMinutes: day.runIsOptional || day.runCompleted ? nil : day.plannedRunMinutes,
                 calendarDay: calendarDays.first { calendar.isDate($0.date, inSameDayAs: day.date) },
                 date: day.date,
                 paceSecondsPerMile: pace,
@@ -249,6 +336,7 @@ enum WeeklyTrainingBuilder {
     static func build(
         plan: TrainingPlan?,
         runs: [RunningWorkoutSummary],
+        crossTraining: [CrossTrainingWorkout] = [],
         lifts: [WorkoutSession],
         now: Date = .now,
         calendar: Calendar = .current
@@ -264,16 +352,32 @@ enum WeeklyTrainingBuilder {
         if let plannedDays, !plannedDays.isEmpty {
             dates = plannedDays.map(\.1)
         } else {
-            let interval = calendar.dateInterval(of: .weekOfYear, for: now)
+            var trainingCalendar = calendar
+            trainingCalendar.firstWeekday = 2
+            let interval = trainingCalendar.dateInterval(of: .weekOfYear, for: now)
             let start = interval?.start ?? calendar.startOfDay(for: now)
             dates = (0..<7).compactMap { calendar.date(byAdding: .day, value: $0, to: start) }
         }
 
+        // The dashboard has dates, not exact timestamps. On each local day
+        // prefer Health's recordings for each sport independently, falling
+        // back to the coach's FIT data only for missing sports.
+        let coachRuns = plan?.coachRuns(calendar: calendar) ?? []
+        let coachCrossTraining = plan?.coachCrossTraining(calendar: calendar) ?? []
         let days = dates.map { date -> WeeklyDaySnapshot in
             let key = TodayWidgetSnapshot.dayKey(for: date, calendar: calendar)
             let planned = plan?.days.first { $0.date == key }
             let dayRuns = runs.filter { calendar.isDate($0.startedAt, inSameDayAs: date) }
-            let combinedRun = combine(dayRuns)
+            let combinedRun = combine(dayRuns.isEmpty ? coachRuns.filter {
+                calendar.isDate($0.startedAt, inSameDayAs: date)
+            } : dayRuns)
+            func activity(_ sport: CrossTrainingSport) -> CrossTrainingWorkout? {
+                func matches(_ workout: CrossTrainingWorkout) -> Bool {
+                    workout.sport == sport && calendar.isDate(workout.startedAt, inSameDayAs: date)
+                }
+                let local = crossTraining.filter(matches)
+                return combine(local.isEmpty ? coachCrossTraining.filter(matches) : local)
+            }
             let dayLifts = lifts
                 .filter { calendar.isDate($0.endedAt ?? $0.startedAt, inSameDayAs: date) }
                 .sorted { $0.startedAt < $1.startedAt }
@@ -293,6 +397,14 @@ enum WeeklyTrainingBuilder {
                 run: combinedRun,
                 lift: matchedLift,
                 extraLift: extraLift,
+                plannedSwim: planned?.plannedSwim,
+                plannedBike: planned?.plannedBike,
+                swim: activity(.swim),
+                bike: activity(.bike),
+                runIsOptional: planned?.runIsOptional ?? false,
+                liftIsOptional: planned?.liftIsOptional ?? false,
+                plannedRunMinutes: planned?.plannedRunMinutes,
+                runWithoutDistance: planned?.hasRun == true && planned?.plannedRunMiles == nil,
                 planText: planned?.text,
                 details: planned?.details ?? []
             )
@@ -317,6 +429,17 @@ enum WeeklyTrainingBuilder {
             endedAt: last.endedAt,
             miles: runs.reduce(0) { $0 + $1.miles },
             duration: runs.reduce(0) { $0 + $1.duration }
+        )
+    }
+
+    private static func combine(_ sessions: [CrossTrainingWorkout]) -> CrossTrainingWorkout? {
+        guard let first = sessions.min(by: { $0.startedAt < $1.startedAt }),
+              let last = sessions.max(by: { $0.endedAt < $1.endedAt }) else { return nil }
+        let distances = sessions.compactMap(\.meters)
+        return CrossTrainingWorkout(
+            id: first.id, sport: first.sport, startedAt: first.startedAt, endedAt: last.endedAt,
+            duration: sessions.reduce(0) { $0 + $1.duration },
+            meters: distances.count == sessions.count ? distances.reduce(0, +) : nil
         )
     }
 
@@ -345,6 +468,7 @@ enum TodayWidgetPublisher {
         store: TodayStore,
         plan: TrainingPlan?,
         runs: [RunningWorkoutSummary],
+        crossTraining: [CrossTrainingWorkout] = [],
         workout: TodayWidgetWorkout? = nil,
         catalog: ExerciseCatalog,
         now: Date = .now,
@@ -354,6 +478,7 @@ enum TodayWidgetPublisher {
             store: store,
             plan: plan,
             runs: runs,
+            crossTraining: crossTraining,
             workout: workout,
             catalog: catalog,
             now: now,
@@ -389,6 +514,7 @@ enum TodayWidgetPublisher {
         store: TodayStore,
         plan: TrainingPlan?,
         runs: [RunningWorkoutSummary],
+        crossTraining: [CrossTrainingWorkout] = [],
         workout: TodayWidgetWorkout? = nil,
         catalog: ExerciseCatalog,
         now: Date = .now,
@@ -398,6 +524,7 @@ enum TodayWidgetPublisher {
             store: store,
             plan: plan,
             runs: runs,
+            crossTraining: crossTraining,
             workout: workout,
             catalog: catalog,
             now: now,
@@ -409,6 +536,7 @@ enum TodayWidgetPublisher {
         store: TodayStore,
         plan: TrainingPlan?,
         runs: [RunningWorkoutSummary],
+        crossTraining: [CrossTrainingWorkout],
         workout: TodayWidgetWorkout?,
         catalog: ExerciseCatalog,
         now: Date,
@@ -418,6 +546,7 @@ enum TodayWidgetPublisher {
         let week = WeeklyTrainingBuilder.build(
             plan: plan,
             runs: runs,
+            crossTraining: crossTraining,
             lifts: store.workouts,
             now: now,
             calendar: calendar
@@ -472,6 +601,9 @@ enum TodayWidgetPublisher {
         day: WeeklyDaySnapshot?,
         catalog: ExerciseCatalog
     ) -> TodayWidgetRecap? {
+        // A recap takes precedence over the plan in every widget family.
+        // Never let a completed first session hide the rest of a double.
+        if let day, day.hasRequiredWork && !day.isFullyComplete { return nil }
         if let lift {
             return TodayWidgetRecap(
                 title: lift.workoutTitle,
@@ -480,13 +612,17 @@ enum TodayWidgetPublisher {
                 regions: WorkoutMuscleCoverage.regionSummary(for: lift, catalog: catalog)
             )
         }
-        guard let day, let run = day.run,
-              day.plannedRunMiles == nil || day.runCompleted else { return nil }
-        return TodayWidgetRecap(
-            title: "Run",
-            miles: run.miles,
-            durationLabel: runDurationLabel(run.duration)
-        )
+        guard let day else { return nil }
+        if let run = day.run, !day.hasRun || day.runCompleted {
+            return TodayWidgetRecap(
+                title: "Run",
+                miles: run.miles,
+                durationLabel: runDurationLabel(run.duration)
+            )
+        }
+        let finished = [day.swim, day.bike].compactMap { $0 }.max { $0.endedAt < $1.endedAt }
+        guard let finished else { return nil }
+        return TodayWidgetRecap(title: finished.sport.title, durationLabel: runDurationLabel(finished.duration))
     }
 
     /// Matches `WorkoutSession.durationLabel` so a run recap and a lift recap
@@ -584,21 +720,7 @@ enum TodayWidgetPublisher {
             )
         }
 
-        let needsRun = day.plannedRunMiles != nil && !day.runCompleted
-        let needsLift = day.plannedLift != nil && !day.liftCompleted
-        let hasPlannedWork = day.plannedRunMiles != nil || day.plannedLift != nil
-
-        if !hasPlannedWork {
-            return (
-                .recovery,
-                "Recovery day",
-                "Recovery counts too",
-                "moon.stars.fill",
-                URL(string: "today://")!
-            )
-        }
-
-        if !needsRun && !needsLift {
+        if day.isFullyComplete {
             return (
                 .done,
                 "Done for the day",
@@ -608,20 +730,42 @@ enum TodayWidgetPublisher {
             )
         }
 
-        let headline: String
-        if needsRun && needsLift {
-            headline = "Run + strength"
-        } else if needsRun {
-            headline = "Run remaining"
-        } else {
-            headline = "Strength remaining"
+        var remaining: [(name: String, symbol: String)] = []
+        if day.plannedSwim?.isOptional == false && !day.swimCompleted {
+            remaining.append(("Swim", CrossTrainingSport.swim.symbol))
         }
+        if day.plannedBike?.isOptional == false && !day.bikeCompleted {
+            remaining.append(("Bike", CrossTrainingSport.bike.symbol))
+        }
+        if day.hasRun && !day.runIsOptional && !day.runCompleted {
+            remaining.append(("Run", "figure.run"))
+        }
+        if day.plannedLift != nil && !day.liftIsOptional && !day.liftCompleted {
+            remaining.append(("Strength", "dumbbell.fill"))
+        }
+        guard let first = remaining.first else {
+            if day.planText == nil {
+                return (.unavailable, "Open Today", "Refresh your plan", "arrow.clockwise", URL(string: "today://")!)
+            }
+            let isRest = day.plannedOther == "Recovery"
+            return (
+                isRest ? .recovery : .plan,
+                isRest ? "Recovery day" : "Today’s plan",
+                day.planText ?? "Open Today",
+                isRest ? "moon.stars.fill" : "calendar",
+                URL(string: "today://")!
+            )
+        }
+        let multiple = remaining.count > 1
+        let headline = multiple
+            ? first.name + " + " + remaining.dropFirst().map { $0.name.lowercased() }.joined(separator: " + ")
+            : "\(first.name) remaining"
         return (
-            needsRun && needsLift ? .plan : .remaining,
+            multiple ? .plan : .remaining,
             headline,
             "Open Today for the private plan",
-            needsLift && !needsRun ? "dumbbell.fill" : "figure.run",
-            needsLift && !needsRun ? URL(string: "today://workout")! : URL(string: "today://")!
+            first.symbol,
+            first.name == "Strength" ? URL(string: "today://workout")! : URL(string: "today://")!
         )
     }
 }

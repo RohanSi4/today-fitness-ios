@@ -135,6 +135,7 @@ enum TodayLiveActivityStateBuilder {
         store: TodayStore,
         plan: TrainingPlan?,
         runs: [RunningWorkoutSummary],
+        crossTraining: [CrossTrainingWorkout] = [],
         catalog: ExerciseCatalog,
         now: Date = .now,
         calendar: Calendar = .current
@@ -143,6 +144,7 @@ enum TodayLiveActivityStateBuilder {
         let week = WeeklyTrainingBuilder.build(
             plan: plan,
             runs: runs,
+            crossTraining: crossTraining,
             lifts: store.workouts,
             now: now,
             calendar: calendar
@@ -185,18 +187,32 @@ enum TodayLiveActivityStateBuilder {
     ) -> TodaySessionAttributes.ContentState {
         var tasks: [TodayActivityTask] = []
 
-        if let miles = day?.plannedRunMiles {
+        if let day {
+            for sport in CrossTrainingSport.allCases {
+                guard let plan = sport == .swim ? day.plannedSwim : day.plannedBike else { continue }
+                let complete = sport == .swim ? day.swimCompleted : day.bikeCompleted
+                guard !plan.isOptional || complete else { continue }
+                tasks.append(TodayActivityTask(
+                    title: plan.durationLabel.map { "\($0) \(sport.title.lowercased())" } ?? sport.title,
+                    symbolName: sport.symbol,
+                    isComplete: complete
+                ))
+            }
+        }
+        if let day, day.hasRun, !day.runIsOptional || day.runCompleted {
+            let title = day.plannedRunMiles.map { "\(formatMiles($0)) mi run" }
+                ?? day.plannedRunMinutes.map { "\($0) min run" } ?? "Run"
             tasks.append(TodayActivityTask(
-                title: "\(formatMiles(miles)) mi run",
+                title: title,
                 symbolName: "figure.run",
-                isComplete: day?.runCompleted == true
+                isComplete: day.runCompleted
             ))
         }
-        if let lift = day?.plannedLift {
+        if let day, let lift = day.plannedLift, !day.liftIsOptional || day.liftCompleted {
             tasks.append(TodayActivityTask(
                 title: lift.title,
                 symbolName: "dumbbell.fill",
-                isComplete: day?.liftCompleted == true
+                isComplete: day.liftCompleted
             ))
         }
         if let other = day?.plannedOther, !other.isEmpty {

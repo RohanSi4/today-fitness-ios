@@ -6,6 +6,7 @@ final class TrainingPlanService: ObservableObject {
     static let shared = TrainingPlanService()
 
     @Published private(set) var plan: TrainingPlan?
+    @Published private(set) var dashboard: DashboardEnvelope?
     @Published private(set) var isLoading = false
     @Published private(set) var lastUpdated: Date?
     @Published private(set) var errorMessage: String?
@@ -71,12 +72,15 @@ final class TrainingPlanService: ObservableObject {
                 throw URLError(.dataLengthExceedsMaximum)
             }
             let envelope = try Self.decoder.decode(DashboardEnvelope.self, from: data)
-            guard let incoming = envelope.trainingPlan, Self.isPlausible(incoming) else {
+            guard envelope.trainingPlan.map(Self.isPlausible) ?? (envelope.load != nil || !envelope.activities.isEmpty) else {
                 throw URLError(.cannotParseResponse)
             }
-            plan = incoming
-            lastUpdated = envelope.generatedAt ?? Date()
+            if let last = dashboard?.generatedAt, let incoming = envelope.generatedAt, incoming < last {
+                throw URLError(.badServerResponse)
+            }
             errorMessage = nil
+            if let timestamp = envelope.generatedAt, timestamp == dashboard?.generatedAt { return }
+            apply(envelope)
             try? data.write(to: cacheURL, options: .atomic)
         } catch {
             // Only claim a fallback exists when one actually does. On a fresh install
@@ -91,17 +95,23 @@ final class TrainingPlanService: ObservableObject {
         guard let data = try? Data(contentsOf: cacheURL),
               data.count <= maximumResponseBytes,
               let envelope = try? Self.decoder.decode(DashboardEnvelope.self, from: data),
-              let cachedPlan = envelope.trainingPlan,
-              Self.isPlausible(cachedPlan) else {
+              envelope.trainingPlan.map(Self.isPlausible) ?? true else {
             return
         }
-        plan = cachedPlan
+        apply(envelope)
+    }
+
+    private func apply(_ envelope: DashboardEnvelope) {
+        dashboard = envelope
+        plan = envelope.trainingPlan
         lastUpdated = envelope.generatedAt
     }
 
     static func isPlausible(_ plan: TrainingPlan) -> Bool {
         let datePattern = /^\d{4}-\d{2}-\d{2}$/
-        guard let earliestAllowedDay = shiftedDateKey(plan.weekStart, days: -7) else {
+        guard CoachDate.parse(plan.weekStart) != nil, CoachDate.parse(plan.weekEnd) != nil,
+              Set(plan.days.map(\.date)).count == plan.days.count,
+              let earliestAllowedDay = shiftedDateKey(plan.weekStart, days: -7) else {
             return false
         }
         return plan.weekStart.wholeMatch(of: datePattern) != nil
@@ -112,6 +122,7 @@ final class TrainingPlanService: ObservableObject {
             && (1...14).contains(plan.days.count)
             && plan.days.allSatisfy { day in
                 day.date.wholeMatch(of: datePattern) != nil
+                    && CoachDate.parse(day.date) != nil
                     // The coach publishes next week on Sunday and carries up to
                     // seven closing days from the current week so Today does not
                     // go blank during the handoff. They are display bridges, not

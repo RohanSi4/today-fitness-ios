@@ -60,7 +60,11 @@ final class HealthKitManager: HealthDataProviding, BodyWeightHealthStoring, Body
     static let shared = HealthKitManager()
 
     var isHealthDataAvailable: Bool {
+#if targetEnvironment(simulator)
+        false
+#else
         HKHealthStore.isHealthDataAvailable()
+#endif
     }
 
     /// Suppresses every authorization prompt when the UI tests are driving.
@@ -274,15 +278,22 @@ final class HealthKitManager: HealthDataProviding, BodyWeightHealthStoring, Body
     }
 
     func fetchRunningWorkouts(start: Date, end: Date) async throws -> [RunningWorkoutSummary] {
+        try await fetchTrainingWorkouts(start: start, end: end).runs
+    }
+
+    func fetchTrainingWorkouts(start: Date, end: Date) async throws -> TrainingWorkouts {
         let samplePredicate = HKQuery.predicateForSamples(
             withStart: start,
             end: end,
             options: [.strictStartDate]
         )
-        let runningPredicate = HKQuery.predicateForWorkouts(with: .running)
+        let sports: [HKWorkoutActivityType] = [.running, .swimming, .cycling]
+        let activityPredicate = NSCompoundPredicate(orPredicateWithSubpredicates: sports.map {
+            HKQuery.predicateForWorkouts(with: $0)
+        })
         let predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [
             samplePredicate,
-            runningPredicate,
+            activityPredicate,
         ])
         let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: false)
 
@@ -302,21 +313,41 @@ final class HealthKitManager: HealthDataProviding, BodyWeightHealthStoring, Body
             store.execute(query)
         }
 
-        return workouts.compactMap { workout in
-            let miles = workout.totalDistance?.doubleValue(for: .mile()) ?? 0
-            guard workout.duration > 0, miles > 0 else { return nil }
-            return RunningWorkoutSummary(
-                id: workout.uuid,
-                startedAt: workout.startDate,
-                endedAt: workout.endDate,
-                miles: miles,
-                duration: workout.duration
-            )
+        var result = TrainingWorkouts()
+        for workout in workouts where workout.duration.isFinite && workout.duration > 0 {
+            let distanceType: HKQuantityTypeIdentifier
+            switch workout.workoutActivityType {
+            case .running: distanceType = .distanceWalkingRunning
+            case .swimming: distanceType = .distanceSwimming
+            case .cycling: distanceType = .distanceCycling
+            default: continue
+            }
+            // A trainer ride can have no distance at all. Keep its duration
+            // while avoiding a fictitious zero-distance sample.
+            let quantity = workout.statistics(for: HKQuantityType(distanceType))?.sumQuantity()
+                ?? workout.totalDistance
+            let meters = quantity?.doubleValue(for: .meter())
+            let distance = meters.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+            if workout.workoutActivityType == .running {
+                guard let distance else { continue }
+                result.runs.append(RunningWorkoutSummary(
+                    id: workout.uuid, startedAt: workout.startDate, endedAt: workout.endDate,
+                    miles: distance / 1_609.344, duration: workout.duration
+                ))
+            } else {
+                result.crossTraining.append(CrossTrainingWorkout(
+                    id: workout.uuid, sport: workout.workoutActivityType == .swimming ? .swim : .bike,
+                    startedAt: workout.startDate, endedAt: workout.endDate,
+                    duration: workout.duration, meters: distance
+                ))
+            }
         }
+        return result
     }
 
     func startSleepWakeMonitoring(onWake: @escaping @Sendable (Date) -> Void) {
-        guard let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
+        guard isHealthDataAvailable, !Self.suppressesAuthorizationPrompts,
+              let sleepType = HKObjectType.categoryType(forIdentifier: .sleepAnalysis) else { return }
 
         let query = HKObserverQuery(sampleType: sleepType, predicate: nil) { [weak self] _, completion, error in
             guard error == nil, let self else {
@@ -373,6 +404,7 @@ final class HealthKitManager: HealthDataProviding, BodyWeightHealthStoring, Body
     }
 
     func startWorkoutMonitoring(onChange: @escaping @Sendable () async -> Void) {
+        guard isHealthDataAvailable, !Self.suppressesAuthorizationPrompts else { return }
         let workoutType = HKWorkoutType.workoutType()
         let query = HKObserverQuery(sampleType: workoutType, predicate: nil) { _, completion, error in
             guard error == nil else {

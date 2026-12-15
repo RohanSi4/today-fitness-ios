@@ -36,6 +36,26 @@ struct WidgetRefreshRetryTests {
 
     private var unlock: Notification.Name { Notification.Name("test.protected-data-available") }
 
+    @Test func unlockReadsHealthAgainBeforePublishingAndCoalescesRetries() async {
+        let publisher = Publisher()
+        let center = NotificationCenter()
+        let refresh = TodayWidgetRefresh()
+        var reads = 0
+        refresh.start(center: center, unlockNotification: unlock, refreshBeforeRetry: {
+            reads += 1
+            publisher.succeeds = true
+        }) { publisher.publish() }
+        defer { refresh.stop() }
+
+        refresh.run()
+        center.post(name: unlock, object: nil)
+        await refresh.retryIfPending()?.value
+
+        #expect(reads == 1)
+        #expect(publisher.attempts == 2)
+        #expect(!refresh.isPending)
+    }
+
     @Test func aPublishThatCouldNotBeWrittenIsRemembered() {
         let publisher = Publisher()
         let refresh = makeRefresh(publisher, center: NotificationCenter(), unlock: unlock)

@@ -32,6 +32,10 @@ final class TodayStore: ObservableObject {
     private(set) var permitsExternalCoachSync: Bool
     private var pendingPersistTask: Task<Void, Never>?
     private var deletedWorkoutIDs: [UUID] = []
+    private var deletedWeightDates: [Date] = []
+    // Same private weight range the coach accepts. One invalid reading would
+    // otherwise cause it to reject the entire history, including all lifts.
+    static let weightRange = 50.0...500.0
 
     /// Read when a template builds its starting exercises, so a workout opens on
     /// the makers he already picked instead of on unbranded rows he has to fix.
@@ -39,7 +43,7 @@ final class TodayStore: ObservableObject {
 
     init(
         storageURL: URL? = nil,
-        calendar: Calendar = .current,
+        calendar: Calendar = .autoupdatingCurrent,
         syncService: (any CoachSyncing)? = nil,
         brandPreferences: BrandPreferences? = nil
     ) {
@@ -47,7 +51,7 @@ final class TodayStore: ObservableObject {
         if let syncService {
             self.syncService = syncService
             permitsExternalCoachSync = true
-        } else if storageURL == nil {
+        } else if storageURL == nil, CoachRefresh.isEnabled {
             self.syncService = CoachSyncService.shared
             permitsExternalCoachSync = true
         } else {
@@ -105,8 +109,9 @@ final class TodayStore: ObservableObject {
         healthKitID: UUID? = nil,
         healthKitOwnedByToday: Bool = false
     ) {
-        guard pounds.isFinite, pounds > 0, pounds < 1_000 else { return }
+        guard Self.weightRange.contains(pounds) else { return }
         let day = calendar.startOfDay(for: date)
+        deletedWeightDates.removeAll { calendar.isDate($0, inSameDayAs: day) }
         weights.removeAll { calendar.isDate($0.date, inSameDayAs: day) }
         weights.append(WeightEntry(
             date: date,
@@ -120,7 +125,8 @@ final class TodayStore: ObservableObject {
     }
 
     func deleteWeight(id: UUID) {
-        guard weights.contains(where: { $0.id == id }) else { return }
+        guard let entry = weights.first(where: { $0.id == id }) else { return }
+        deletedWeightDates.append(entry.date)
         weights.removeAll { $0.id == id }
         persist(syncAfterSave: true)
     }
@@ -163,30 +169,26 @@ final class TodayStore: ObservableObject {
     }
 
     func mergeHealthWeights(_ entries: [WeightEntry]) {
-        var changed = false
-        for entry in entries
-            .filter({ $0.pounds.isFinite && $0.pounds > 0 && $0.pounds < 1_000 })
-            .sorted(by: { $0.date < $1.date }) {
-            // Every HealthKit fetch rebuilds these values with fresh ids, so a plain
-            // replace rewrote identical rows, churned SwiftUI identity, and fired a
-            // coach sync on every single weight save. Only take a genuine change.
-            let existing = weights.first { calendar.isDate($0.date, inSameDayAs: entry.date) }
-            if existing?.isUserEntered == true,
-               existing?.healthKitID != entry.healthKitID {
-                continue
-            }
-            if let existing,
-               existing.date == entry.date,
-               existing.pounds == entry.pounds,
-               existing.healthKitID == entry.healthKitID {
-                continue
-            }
-            weights.removeAll { calendar.isDate($0.date, inSameDayAs: entry.date) }
-            weights.append(entry)
-            changed = true
+        // Choose one candidate per day before comparing. Visiting two scale
+        // samples in sequence used to resend an identical archive on every read.
+        let deleted = Set(deletedWeightDates.map(calendar.startOfDay(for:)))
+        var changes: [Date: WeightEntry] = [:]
+        for entry in entries where Self.weightRange.contains(entry.pounds) {
+            let day = calendar.startOfDay(for: entry.date)
+            guard !deleted.contains(day), changes[day].map({ $0.date >= entry.date }) != true else { continue }
+            changes[day] = entry
         }
-        guard changed else { return }
-        weights.sort { $0.date > $1.date }
+        for existing in weights {
+            let day = calendar.startOfDay(for: existing.date)
+            guard let entry = changes[day] else { continue }
+            if existing.isUserEntered == true || existing.date > entry.date ||
+                (existing.date == entry.date && existing.pounds == entry.pounds && existing.healthKitID == entry.healthKitID) {
+                changes[day] = nil
+            }
+        }
+        guard !changes.isEmpty else { return }
+        let kept = weights.filter { changes[calendar.startOfDay(for: $0.date)] == nil }
+        weights = (kept + changes.values).sorted { $0.date > $1.date }
         persist(syncAfterSave: true)
     }
 
@@ -222,6 +224,7 @@ final class TodayStore: ObservableObject {
     func finishActiveWorkout() -> WorkoutSession? {
         guard var workout = activeWorkout, workout.completedSetCount > 0 else { return nil }
         workout.endedAt = Date()
+        deletedWorkoutIDs.removeAll { $0 == workout.id }
         workouts.insert(workout, at: 0)
         activeWorkout = nil
         persist(syncAfterSave: true)
@@ -229,8 +232,9 @@ final class TodayStore: ObservableObject {
     }
 
     func discardActiveWorkout() {
+        guard let workout = activeWorkout else { return }
         activeWorkout = nil
-        persist()
+        persist(syncAfterSave: deletedWorkoutIDs.contains(workout.id))
     }
 
     func deleteWorkout(id: UUID) {
@@ -254,6 +258,9 @@ final class TodayStore: ObservableObject {
         guard activeWorkout == nil,
               let index = workouts.firstIndex(where: { $0.id == id }) else { return false }
         var reopened = workouts.remove(at: index)
+        // The coach keeps older sessions unless explicitly removed. Retire
+        // the previous completion until this workout is finished again.
+        deletedWorkoutIDs.append(reopened.id)
         reopened.endedAt = nil
         activeWorkout = reopened
         persist(syncAfterSave: true)
@@ -271,6 +278,12 @@ final class TodayStore: ObservableObject {
         persist()
     }
 
+    func flushPendingPersistence() {
+        if pendingPersistTask != nil || hasUnsavedChanges {
+            flushPersistence()
+        }
+    }
+
     func dismissRecoveryMessage() {
         dataRecoveryMessage = nil
     }
@@ -282,11 +295,21 @@ final class TodayStore: ObservableObject {
             activeWorkout: activeWorkout,
             goalWeight: goalWeight,
             routines: routines,
-            deletedWorkoutIDs: deletedWorkoutIDs
+            deletedWorkoutIDs: deletedWorkoutIDs,
+            deletedWeightDates: deletedWeightDates
         )
     }
 
+    var canUploadArchive: Bool {
+        // Keychain pairing can outlive an app reinstall. An empty cold start
+        // must never replace the last encrypted copy on the server.
+        hasReliableData && !hasUnsavedChanges &&
+            (!weights.isEmpty || !workouts.isEmpty || !deletedWorkoutIDs.isEmpty || !deletedWeightDates.isEmpty)
+    }
+
     func syncWithCoach() async {
+        if pendingPersistTask != nil { persist() }
+        guard canUploadArchive else { return }
         await syncService.sync(snapshot: syncSnapshot, catalog: .shared)
     }
 
@@ -496,6 +519,7 @@ final class TodayStore: ObservableObject {
         activeWorkout = stored.activeWorkout
         routines = stored.routines
         deletedWorkoutIDs = stored.deletedWorkoutIDs
+        deletedWeightDates = stored.deletedWeightDates
         goalWeight = stored.goalWeight.isFinite && stored.goalWeight > 0
             ? stored.goalWeight
             : StoredTodayData.defaultGoalWeight
@@ -504,7 +528,11 @@ final class TodayStore: ObservableObject {
     /// Layer entries that only ever existed in memory back on top of a load, newest
     /// wins per day, so a recovered read cannot erase what was logged in the meantime.
     private func reapply(_ pending: StoredTodayData) {
+        deletedWeightDates.append(contentsOf: pending.deletedWeightDates)
+        let deletedDays = Set(deletedWeightDates.map(calendar.startOfDay(for:)))
+        weights.removeAll { deletedDays.contains(calendar.startOfDay(for: $0.date)) }
         for entry in pending.weights.sorted(by: { $0.date < $1.date }) {
+            deletedWeightDates.removeAll { calendar.isDate($0, inSameDayAs: entry.date) }
             weights.removeAll { calendar.isDate($0.date, inSameDayAs: entry.date) }
             weights.append(entry)
         }
@@ -606,8 +634,10 @@ final class TodayStore: ObservableObject {
                 )
             }
             try data.write(to: storageURL, options: [.atomic, .completeFileProtection])
+            let retryingSave = hasUnsavedChanges
             hasUnsavedChanges = false
-            if syncAfterSave {
+            if retryingSave { dataRecoveryMessage = nil }
+            if (syncAfterSave || retryingSave) && canUploadArchive {
                 syncService.scheduleSync(snapshot: value, catalog: .shared)
             }
         } catch {

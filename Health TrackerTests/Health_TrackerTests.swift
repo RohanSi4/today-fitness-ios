@@ -125,7 +125,7 @@ struct RecapMathTests {
 
 @MainActor
 struct DailyRecapViewModelTests {
-    @Test func unavailableHealthKitAutomaticallyUsesSampleData() async {
+    @Test func unavailableHealthRequiresExplicitSampleRequest() async {
         let healthData = StubHealthData(isHealthDataAvailable: false)
         let notifications = StubNotifications()
         let viewModel = DailyRecapViewModel(
@@ -136,6 +136,11 @@ struct DailyRecapViewModelTests {
 
         await viewModel.load(targetDate: Date(timeIntervalSince1970: 0), useSampleData: false)
 
+        guard case .error = viewModel.state else {
+            Issue.record("Missing Health access should show an unavailable state")
+            return
+        }
+        await viewModel.load(targetDate: Date(timeIntervalSince1970: 0), useSampleData: true)
         guard case .loaded(_, let source) = viewModel.state else {
             Issue.record("Expected sample recap to load")
             return

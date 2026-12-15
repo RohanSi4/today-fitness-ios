@@ -34,12 +34,13 @@ final class DailyRecapViewModel: ObservableObject {
     func load(targetDate: Date?, useSampleData: Bool) async {
         state = .loading
 
-        if useSampleData || !healthData.isHealthDataAvailable {
+        if useSampleData {
             let date = recapDate(from: targetDate)
-            let reason = healthData.isHealthDataAvailable
-                ? "Previewing a deterministic demo day"
-                : "HealthKit is unavailable in Simulator"
-            state = .loaded(.mock(for: date), source: .sample(reason: reason))
+            state = .loaded(.mock(for: date), source: .sample(reason: "Previewing a deterministic demo day"))
+            return
+        }
+        guard healthData.isHealthDataAvailable else {
+            state = .error(HealthKitError.healthDataNotAvailable.localizedDescription)
             return
         }
 

@@ -9,6 +9,7 @@ struct ContentView: View {
     @StateObject private var catalog = ExerciseCatalog.shared
     @StateObject private var coachSync = CoachSyncService.shared
     @StateObject private var runService = RunningWorkoutService.shared
+    @State private var didStartWorkouts = false
     @ObservedObject private var intentRouter = TodayIntentRouter.shared
     /// The last workout payload actually handed to WidgetKit, so a redundant
     /// push can be recognised as redundant. See `publishWidgetSnapshot`.
@@ -66,15 +67,7 @@ struct ContentView: View {
         .onChange(of: intentRouter.route) { _, route in
             handleIntentRoute(route)
         }
-        .task {
-            handleIntentRoute(intentRouter.route)
-            await runService.start()
-            publishWidgetSnapshot()
-            syncLiveActivity(ensuring: true)
-            if coachSync.isConnected, coachSync.hasPendingChanges {
-                await store.syncWithCoach()
-            }
-        }
+        .task { handleIntentRoute(intentRouter.route) }
         .onChange(of: store.weights) { _, _ in publishWidgetSnapshot() }
         .onChange(of: store.workouts) { _, _ in publishWidgetSnapshot() }
         .onChange(of: store.activeWorkout) { previous, updated in
@@ -85,6 +78,7 @@ struct ContentView: View {
         }
         .onChange(of: planService.plan) { _, _ in publishWidgetSnapshot() }
         .onChange(of: runService.workouts) { _, _ in publishWidgetSnapshot() }
+        .onChange(of: runService.crossTraining) { _, _ in publishWidgetSnapshot() }
         .onOpenURL { url in
             guard url.scheme == "today" else { return }
             switch url.host {
@@ -97,28 +91,37 @@ struct ContentView: View {
             default: appState.selectedTab = .today
             }
         }
-        .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
-                store.flushPersistence()
-            } else {
-                // If a background launch happened while the phone was locked, the
-                // store came up empty and refused to write. Now that we are
-                // foreground the device is unlocked, so the real data can load.
-                store.reloadIfUnreadable()
-                Task {
-                    async let runs: Void = runService.refresh()
-                    async let plan: Void = planService.refresh()
-                    _ = await (runs, plan)
-                    publishWidgetSnapshot()
-                    // Re-arms the card after iOS has expired it, which it does
-                    // after roughly 8 hours no matter what the app wants.
-                    syncLiveActivity(ensuring: true)
-                    if coachSync.isConnected, coachSync.hasPendingChanges {
-                        await store.syncWithCoach()
-                    }
+        .onChange(of: scenePhase, initial: true) { previous, phase in
+            if previous == .active && phase != .active { store.flushPendingPersistence() }
+            if phase == .background {
+                CoachRefresh.schedule()
+                if coachSync.hasPendingChanges && coachSync.needsRefresh {
+                    Task { await store.syncWithCoach() }
                 }
+            } else if phase == .active {
+                store.reloadIfUnreadable()
+                Task { await refreshForeground() }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+            guard scenePhase != .active, coachSync.hasPendingChanges else { return }
+            Task { await CoachRefresh.perform(store: store, service: coachSync) }
+        }
+    }
+
+    private func refreshForeground() async {
+        async let coach: Void = CoachRefresh.perform(store: store, service: coachSync)
+        async let plan: Void = planService.refresh()
+        if !didStartWorkouts {
+            didStartWorkouts = true
+            await runService.start()
+            Health_TrackerApp.observeWorkouts()
+        } else {
+            await runService.refresh()
+        }
+        publishWidgetSnapshot()
+        syncLiveActivity(ensuring: true)
+        _ = await (coach, plan)
     }
 
     private func handleIntentRoute(_ route: TodayIntentRoute?) {
@@ -141,6 +144,7 @@ struct ContentView: View {
     ///   actually renders has moved - roughly once per checked set. Every other
     ///   caller is already rare and publishes unconditionally.
     private func publishWidgetSnapshot(onlyIfWorkoutChanged: Bool = false) {
+        guard !runService.lastReadFailed else { return }
         let workout = TodayWidgetWorkoutBuilder.make(
             from: store.activeWorkout,
             catalog: catalog
@@ -151,6 +155,7 @@ struct ContentView: View {
             store: store,
             plan: planService.plan,
             runs: runService.workouts,
+            crossTraining: runService.crossTraining,
             workout: workout,
             catalog: catalog
         )
@@ -170,6 +175,7 @@ struct ContentView: View {
             store: store,
             plan: planService.plan,
             runs: runService.workouts,
+            crossTraining: runService.crossTraining,
             catalog: catalog
         ) else { return }
         Task {
@@ -188,10 +194,18 @@ enum TodayPalette {
     /// the tab bar tint and the weight trend line all but disappeared at night,
     /// which is when a gym session actually gets logged. Each colour now carries
     /// a lighter variant for dark mode.
-    static let accent = adaptive(
-        light: (red: 0.16, green: 0.43, blue: 0.31),
-        dark: (red: 0.36, green: 0.76, blue: 0.55)
-    )
+    ///
+    /// Values follow rohansingh04.com/fitness so the app and the public page read
+    /// as one product: the site's green accent and its per-sport colours.
+    static let accent = adaptive(hex: 0x3D6B49, darkHex: 0x6BAA7A)
+    static let swim = adaptive(hex: 0x0677B6, darkHex: 0x55CFFF)
+    static let bike = adaptive(hex: 0x617B00, darkHex: 0xC2EF5B)
+    static let run = adaptive(hex: 0xC23C16, darkHex: 0xFF7953)
+    static let strength = adaptive(hex: 0x7651CE, darkHex: 0xC09AFF)
+    /// Hairline card border, the site's `--line`.
+    static let line = adaptive(hex: 0xDADDE1, darkHex: 0x2C2E30)
+    /// The one dark panel, used for a screen's lead summary like the site hero.
+    static let hero = adaptive(hex: 0x101316, darkHex: 0x1A1D20)
     static let muscle = adaptive(
         light: (red: 0.86, green: 0.16, blue: 0.18),
         dark: (red: 0.98, green: 0.42, blue: 0.42)
@@ -203,6 +217,13 @@ enum TodayPalette {
 
     private typealias Components = (red: Double, green: Double, blue: Double)
 
+    private static func adaptive(hex: UInt32, darkHex: UInt32) -> Color {
+        func components(_ value: UInt32) -> Components {
+            (Double((value >> 16) & 0xFF) / 255, Double((value >> 8) & 0xFF) / 255, Double(value & 0xFF) / 255)
+        }
+        return adaptive(light: components(hex), dark: components(darkHex))
+    }
+
     private static func adaptive(light: Components, dark: Components) -> Color {
         Color(UIColor { traits in
             let value = traits.userInterfaceStyle == .dark ? dark : light
@@ -213,10 +234,10 @@ enum TodayPalette {
 
 extension View {
     func todayCard() -> some View {
-        background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .stroke(Color.primary.opacity(0.055), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(TodayPalette.line, lineWidth: 1)
             }
     }
 }

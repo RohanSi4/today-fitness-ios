@@ -3,7 +3,9 @@ import SwiftUI
 struct DailyRecapView: View {
     let targetDate: Date?
 
-    @AppStorage("useMockData") private var useSampleData = RecapLaunchEnvironment.prefersSampleData
+    /// Sample data exists for UI tests only. It used to be a menu toggle persisted
+    /// in UserDefaults, so one tap could leave the real app showing a fake night.
+    private let useSampleData = RecapLaunchEnvironment.prefersSampleData
     @StateObject private var viewModel: DailyRecapViewModel
     @State private var reminderResult: ReminderResult?
 
@@ -49,11 +51,7 @@ struct DailyRecapView: View {
         case .idle, .loading:
             RecapLoadingView()
         case .error(let message):
-            RecapErrorView(
-                message: message,
-                retry: retry,
-                showSampleData: showSampleData
-            )
+            RecapErrorView(message: message, retry: retry)
         case .loaded(let recap, let source):
             DailyRecapContentView(recap: recap, source: source)
                 .refreshable { await retryAsync() }
@@ -65,11 +63,6 @@ struct DailyRecapView: View {
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
                 Button(
-                    useSampleData ? "Use Health data" : "Use sample data",
-                    systemImage: useSampleData ? "heart.text.square" : "sparkles",
-                    action: toggleDataSource
-                )
-                Button(
                     "Enable morning reminders",
                     systemImage: "bell.badge",
                     action: enableReminders
@@ -80,14 +73,6 @@ struct DailyRecapView: View {
                     .accessibilityLabel("Recap options")
             }
         }
-    }
-
-    private func toggleDataSource() {
-        useSampleData.toggle()
-    }
-
-    private func showSampleData() {
-        useSampleData = true
     }
 
     private func retry() {
@@ -176,7 +161,6 @@ private struct RecapLoadingView: View {
 private struct RecapErrorView: View {
     let message: String
     let retry: () -> Void
-    let showSampleData: () -> Void
 
     var body: some View {
         ContentUnavailableView {
@@ -186,8 +170,6 @@ private struct RecapErrorView: View {
         } actions: {
             Button("Try again", action: retry)
                 .buttonStyle(.borderedProminent)
-            Button("Preview sample data", action: showSampleData)
-                .buttonStyle(.bordered)
         }
         .padding()
     }
@@ -200,11 +182,8 @@ private struct LoadRequest: Equatable {
 
 private enum RecapLaunchEnvironment {
     static var prefersSampleData: Bool {
-#if targetEnvironment(simulator)
-        true
-#else
-        ProcessInfo.processInfo.arguments.contains("--sample-data")
-#endif
+        let arguments = ProcessInfo.processInfo.arguments
+        return arguments.contains("-useMockData") || arguments.contains("--sample-data")
     }
 }
 

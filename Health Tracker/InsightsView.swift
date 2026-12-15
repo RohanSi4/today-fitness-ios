@@ -243,12 +243,13 @@ struct InsightsView: View {
     }
 
     private var coachSyncSummary: String {
+        let freshness = CoachSyncFreshness(lastSyncedAt: coachSync.lastSyncedAt).label()
         switch coachSync.state {
-        case .notConnected: "Connect Today to the private fitness coach"
-        case .ready: "Changes are waiting to sync"
-        case .syncing: "Sending the latest fitness data"
-        case .synced(let date): "Up to date \(date.formatted(.relative(presentation: .named)))"
-        case .failed: "Saved here and waiting to retry"
+        case .notConnected: return "Not connected"
+        case .ready: return "Waiting to upload. \(freshness)"
+        case .syncing: return "Uploading"
+        case .synced: return freshness
+        case .failed: return "Upload failed. \(freshness)"
         }
     }
 
@@ -264,6 +265,7 @@ struct InsightsView: View {
                 snapshot: WeeklyTrainingBuilder.build(
                     plan: planService.plan,
                     runs: runService.workouts,
+                    crossTraining: runService.crossTraining,
                     lifts: store.workouts
                 ),
                 runDataIsTrustworthy: runService.hasTrustworthyRunData

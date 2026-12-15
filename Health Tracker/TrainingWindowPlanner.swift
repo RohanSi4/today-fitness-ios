@@ -18,6 +18,8 @@ struct SessionNeed: Equatable, Sendable {
     enum Kind: Equatable, Sendable {
         case run
         case lift
+        case swim
+        case bike
     }
 
     let kind: Kind
@@ -159,6 +161,9 @@ enum TrainingWindowPlanner {
     static func needs(
         plannedRunMiles: Double?,
         plannedLift: WorkoutKind?,
+        swimMinutes: Int? = nil,
+        bikeMinutes: Int? = nil,
+        runMinutes: Int? = nil,
         paceSecondsPerMile: Double
     ) -> [SessionNeed] {
         var needs: [SessionNeed] = []
@@ -166,6 +171,16 @@ enum TrainingWindowPlanner {
             needs.append(
                 SessionNeed(kind: .run, working: miles * paceSecondsPerMile, overhead: runOverhead)
             )
+        } else if let runMinutes, runMinutes > 0, bikeMinutes == nil {
+            needs.append(SessionNeed(kind: .run, working: Double(runMinutes) * 60, overhead: runOverhead))
+        }
+        if let swimMinutes, swimMinutes > 0 {
+            needs.append(SessionNeed(kind: .swim, working: Double(swimMinutes) * 60, overhead: runOverhead))
+        }
+        if let bikeMinutes, bikeMinutes > 0 {
+            // A timed transition run has to fit directly after its ride.
+            let transition = plannedRunMiles == nil ? Double(runMinutes ?? 0) : 0
+            needs.append(SessionNeed(kind: .bike, working: (Double(bikeMinutes) + transition) * 60, overhead: runOverhead))
         }
         if plannedLift != nil {
             needs.append(SessionNeed(kind: .lift, working: liftWorkingTime, overhead: liftOverhead))
@@ -207,6 +222,9 @@ enum TrainingWindowPlanner {
     static func fit(
         plannedRunMiles: Double?,
         plannedLift: WorkoutKind?,
+        swimMinutes: Int? = nil,
+        bikeMinutes: Int? = nil,
+        runMinutes: Int? = nil,
         calendarDay: CalendarDay?,
         date: Date,
         paceSecondsPerMile: Double,
@@ -215,6 +233,9 @@ enum TrainingWindowPlanner {
         let needs = needs(
             plannedRunMiles: plannedRunMiles,
             plannedLift: plannedLift,
+            swimMinutes: swimMinutes,
+            bikeMinutes: bikeMinutes,
+            runMinutes: runMinutes,
             paceSecondsPerMile: paceSecondsPerMile
         )
         guard !needs.isEmpty else { return .rest }

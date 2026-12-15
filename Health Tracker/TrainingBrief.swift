@@ -49,10 +49,14 @@ enum TrainingBrief {
     /// What the day was asked to do, in the fewest words that stay accurate.
     static func describe(_ day: WeeklyDaySnapshot) -> String {
         var parts: [String] = []
-        if let miles = day.plannedRunMiles, miles > 0 {
+        if let miles = day.plannedRunMiles, miles > 0, !day.runCompleted && !day.runIsOptional {
             parts.append(miles == miles.rounded() ? "\(Int(miles)) mi" : String(format: "%.1f mi", miles))
+        } else if let minutes = day.plannedRunMinutes, !day.runCompleted && !day.runIsOptional {
+            parts.append("a \(minutes) min run")
         }
-        if day.plannedLift != nil {
+        if day.plannedSwim?.isOptional == false && !day.swimCompleted { parts.append("a swim") }
+        if day.plannedBike?.isOptional == false && !day.bikeCompleted { parts.append("a ride") }
+        if day.plannedLift != nil && !day.liftIsOptional && !day.liftCompleted {
             parts.append("a lift")
         }
         return parts.isEmpty ? "training" : parts.joined(separator: " and ")

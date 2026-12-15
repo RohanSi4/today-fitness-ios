@@ -9,6 +9,73 @@ import Testing
 
 @MainActor
 struct StoreDataSafetyTests {
+    @Test func anEmptyOrUnreadableLaunchCannotUploadOverTheCoachArchive() async throws {
+        let url = temporaryURL("locked-sync")
+        let recorder = RecordingCoachSync()
+        let empty = TodayStore(storageURL: url, syncService: recorder)
+        await empty.syncWithCoach()
+        #expect(recorder.uploadedSnapshots.isEmpty)
+
+        let original = TodayStore(storageURL: url)
+        original.recordWeight(184, on: referenceDay)
+        try makeUnreadable(url)
+        let locked = TodayStore(storageURL: url, syncService: recorder)
+        locked.recordWeight(183, on: referenceDay.addingTimeInterval(86_400))
+        await locked.syncWithCoach()
+        #expect(recorder.uploadedSnapshots.isEmpty)
+        #expect(recorder.scheduledSnapshots.isEmpty)
+
+        try makeReadable(url)
+        locked.reloadIfUnreadable()
+        #expect(recorder.scheduledSnapshots.first?.weights.count == 2)
+    }
+
+    @Test func scaleRefreshKeepsTheNewestEntryAndRespectsExplicitDeletionAcrossLaunches() throws {
+        let url = temporaryURL("scale-deletion")
+        let recorder = RecordingCoachSync()
+        let store = TodayStore(storageURL: url, calendar: utcCalendar, syncService: recorder)
+        let later = referenceDay.addingTimeInterval(600)
+        let entries = [
+            WeightEntry(date: later, pounds: 183.4, healthKitID: UUID()),
+            WeightEntry(date: referenceDay, pounds: 182, healthKitID: UUID()),
+            WeightEntry(date: later.addingTimeInterval(30), pounds: 10, healthKitID: UUID())
+        ]
+        store.mergeHealthWeights(entries)
+        store.mergeHealthWeights(entries)
+        #expect(store.latestWeight?.date == later)
+        #expect(recorder.scheduledSnapshots.count == 1)
+        store.deleteWeight(id: try #require(store.latestWeight?.id))
+        #expect(recorder.scheduledSnapshots.last?.deletedWeightDates == [later])
+
+        let reloaded = TodayStore(storageURL: url, calendar: utcCalendar)
+        reloaded.mergeHealthWeights(entries)
+        #expect(reloaded.weights.isEmpty)
+        #expect(reloaded.syncSnapshot.deletedWeightDates == [later])
+        reloaded.recordWeight(185, on: referenceDay)
+        #expect(reloaded.syncSnapshot.deletedWeightDates.isEmpty)
+        #expect(reloaded.latestWeight?.pounds == 185)
+    }
+
+    @Test func reopeningRetiresACompletionUntilItIsRefinished() throws {
+        let url = temporaryURL("reopen-or-discard")
+        let store = TodayStore(storageURL: url)
+        store.beginWorkout(kind: .upper, catalog: .shared)
+        var workout = try #require(store.activeWorkout)
+        workout.exercises[0].sets[0].isComplete = true
+        store.updateActiveWorkout(workout)
+        let finished = try #require(store.finishActiveWorkout())
+        #expect(store.reopenWorkout(id: finished.id))
+        #expect(store.syncSnapshot.deletedWorkoutIDs == [finished.id])
+        #expect(store.finishActiveWorkout()?.id == finished.id)
+        #expect(store.syncSnapshot.deletedWorkoutIDs.isEmpty)
+        #expect(store.reopenWorkout(id: finished.id))
+        store.discardActiveWorkout()
+        let reloaded = TodayStore(storageURL: url)
+        #expect(reloaded.syncSnapshot.deletedWorkoutIDs == [finished.id])
+        #expect(reloaded.workouts.isEmpty)
+        #expect(reloaded.activeWorkout == nil)
+    }
+
     @Test func aLockedFileLoadsNothingAndOverwritesNothing() throws {
         let url = temporaryURL("locked-archive")
         let seeded = TodayStore(storageURL: url, calendar: utcCalendar)
@@ -278,12 +345,15 @@ struct StoreDataSafetyTests {
 @MainActor
 private final class RecordingCoachSync: CoachSyncing {
     private(set) var scheduledSnapshots: [StoredTodayData] = []
+    private(set) var uploadedSnapshots: [StoredTodayData] = []
 
     func scheduleSync(snapshot: StoredTodayData, catalog: ExerciseCatalog) {
         scheduledSnapshots.append(snapshot)
     }
 
-    func sync(snapshot: StoredTodayData, catalog: ExerciseCatalog) async {}
+    func sync(snapshot: StoredTodayData, catalog: ExerciseCatalog) async {
+        uploadedSnapshots.append(snapshot)
+    }
 }
 
 /// Serialized: these share one intercepting URL protocol, and the in-flight tests
@@ -291,6 +361,44 @@ private final class RecordingCoachSync: CoachSyncing {
 @MainActor
 @Suite(.serialized, .timeLimit(.minutes(1)))
 struct CoachSyncReliabilityTests {
+    @Test func aRejectedReceiptRemainsPendingEvenWithHTTP200() async throws {
+        let service = try makeService()
+        syncStub.reset(accepted: false)
+        await service.sync(snapshot: StoredTodayData(), catalog: .shared)
+        #expect(service.hasPendingChanges)
+        #expect(service.needsRefresh)
+        #expect(service.lastSyncedAt == nil)
+        guard case .failed = service.state else {
+            Issue.record("The server declined this batch")
+            return
+        }
+        syncStub.reset()
+        await service.sync(snapshot: StoredTodayData(), catalog: .shared)
+        #expect(!service.needsRefresh)
+        #expect(service.lastSyncedAt != nil)
+    }
+
+    @Test func disconnectingDuringAnUploadInvalidatesItsReceipt() async throws {
+        let service = try makeService()
+        let (started, continuation) = AsyncStream.makeStream(of: Void.self)
+        let release = DispatchSemaphore(value: 0)
+        syncStub.reset()
+        syncStub.setGate {
+            continuation.yield()
+            _ = release.wait(timeout: .now() + 20)
+        }
+        async let inFlight: Void = service.sync(snapshot: StoredTodayData(), catalog: .shared)
+        #expect(await signalArrives(on: started))
+        service.disconnect()
+        syncStub.setGate(nil)
+        release.signal()
+        await inFlight
+        #expect(!service.isConnected)
+        #expect(!service.hasPendingChanges)
+        #expect(service.lastSyncedAt == nil)
+        #expect(service.state == .notConnected)
+    }
+
     @Test func aSecondChangeDuringAnUploadIsQueuedRatherThanDropped() async throws {
         let service = try makeService()
         let catalog = ExerciseCatalog(cacheURL: temporaryURL("queued-catalog"))
@@ -370,6 +478,8 @@ struct CoachSyncReliabilityTests {
         let batchID = try #require(object["batchId"] as? String)
         let deviceID = try #require(object["deviceId"] as? String)
         let createdAt = try #require(object["createdAt"] as? String)
+        #expect(createdAt.contains("."))
+        #expect(object["recovery"] == nil)
         let encryption = try #require(object["encryption"] as? [String: Any])
         let keyID = try #require(encryption["keyId"] as? String)
         let nonceString = try #require(encryption["nonce"] as? String)
@@ -395,6 +505,7 @@ struct CoachSyncReliabilityTests {
         )
         let privateObject = try #require(JSONSerialization.jsonObject(with: plaintext) as? [String: Any])
         #expect(privateObject["schemaVersion"] as? Int == 2)
+        #expect(privateObject["generatedAt"] as? String == createdAt)
     }
 
     @Test func aServerErrorIsRetriedAndARejectionIsNot() async throws {
@@ -571,7 +682,7 @@ final class SyncStubProtocol: URLProtocol {
             return
         }
         let batchId = Self.batchID(from: body) ?? ""
-        let payload = Data(#"{"ok":true,"batchId":"\#(batchId)"}"#.utf8)
+        let payload = Data(#"{"ok":true,"accepted":\#(syncStub.accepted),"batchId":"\#(batchId)"}"#.utf8)
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: payload)
         client?.urlProtocolDidFinishLoading(self)
@@ -655,6 +766,13 @@ final class SyncStubState: @unchecked Sendable {
     private var bodies: [Data] = []
     private var gate: (() -> Void)?
     private var statusCode = 200
+    private var acceptsUploads = true
+
+    var accepted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return acceptsUploads
+    }
 
     var requestCount: Int {
         lock.lock()
@@ -674,12 +792,13 @@ final class SyncStubState: @unchecked Sendable {
         return bodies.last
     }
 
-    func reset() {
+    func reset(accepted: Bool = true) {
         lock.lock()
         defer { lock.unlock() }
         bodies = []
         gate = nil
         statusCode = 200
+        acceptsUploads = accepted
     }
 
     func setStatus(_ value: Int) {

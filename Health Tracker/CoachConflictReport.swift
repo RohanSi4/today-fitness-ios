@@ -39,8 +39,8 @@ enum CoachConflictReport {
         }
 
         let clear = snapshot.days.filter {
-            snapshot.containsInDeclaredWeek($0.date) && !$0.fit.isConflict
-                && ($0.plannedRunMiles != nil || $0.plannedLift != nil)
+            snapshot.containsInDeclaredWeek($0.date) && $0.fit.window != nil && !$0.fit.isConflict
+                && $0.hasRequiredWork
         }
         lines.append("")
         if clear.isEmpty {

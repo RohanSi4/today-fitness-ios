@@ -538,6 +538,8 @@ struct StoredTodayData: Codable {
     /// IDs intentionally removed by the user. The remote archive needs these to
     /// distinguish a deletion from a workout omitted by a rolling export window.
     var deletedWorkoutIDs: [UUID] = []
+    /// Preserve the sample instant so the coach can resolve its original day after travel.
+    var deletedWeightDates: [Date] = []
 
     /// Entries that were in the file but could not be decoded, so this value is a
     /// partial view of what is on disk. Never encoded. `TodayStore` uses it to keep
@@ -552,6 +554,7 @@ struct StoredTodayData: Codable {
         case goalWeight
         case routines
         case deletedWorkoutIDs
+        case deletedWeightDates
     }
 
     init(
@@ -560,7 +563,8 @@ struct StoredTodayData: Codable {
         activeWorkout: WorkoutSession? = nil,
         goalWeight: Double = StoredTodayData.defaultGoalWeight,
         routines: [HypertrophyTemplate] = HypertrophyProgramming.templates,
-        deletedWorkoutIDs: [UUID] = []
+        deletedWorkoutIDs: [UUID] = [],
+        deletedWeightDates: [Date] = []
     ) {
         self.weights = weights
         self.workouts = workouts
@@ -568,6 +572,7 @@ struct StoredTodayData: Codable {
         self.goalWeight = goalWeight
         self.routines = routines
         self.deletedWorkoutIDs = deletedWorkoutIDs
+        self.deletedWeightDates = deletedWeightDates
     }
 
     // Decoding is deliberately element-by-element. The synthesised array decode is
@@ -595,6 +600,7 @@ struct StoredTodayData: Codable {
         routines = (try? container.decode([HypertrophyTemplate].self, forKey: .routines))
             .map(Self.validatedRoutines) ?? HypertrophyProgramming.templates
         deletedWorkoutIDs = (try? container.decode([UUID].self, forKey: .deletedWorkoutIDs)) ?? []
+        deletedWeightDates = try Self.decodeLossyArray(Date.self, from: container, forKey: .deletedWeightDates, dropped: &dropped)
         unreadableEntryCount = dropped
     }
 
@@ -606,6 +612,7 @@ struct StoredTodayData: Codable {
         try container.encode(goalWeight, forKey: .goalWeight)
         try container.encode(routines, forKey: .routines)
         try container.encode(deletedWorkoutIDs, forKey: .deletedWorkoutIDs)
+        try container.encode(deletedWeightDates, forKey: .deletedWeightDates)
     }
 
     private static func validatedRoutines(_ decoded: [HypertrophyTemplate]) -> [HypertrophyTemplate] {
@@ -646,16 +653,18 @@ private struct LossyDecoded<T: Decodable>: Decodable {
     }
 }
 
-struct DashboardEnvelope: Codable {
-    let generatedAt: Date?
-    let trainingPlan: TrainingPlan?
-}
-
 struct TrainingPlan: Codable, Equatable {
     let weekStart: String
     let weekEnd: String
     let prescribedMiles: Double
     let days: [TrainingPlanDay]
+    // The API sends activities beside the plan. Keep the two together when
+    // publishing a new week to the app, Live Activity and widget.
+    var activities: [CoachActivity] = []
+
+    private enum CodingKeys: CodingKey {
+        case weekStart, weekEnd, prescribedMiles, days
+    }
 }
 
 struct TrainingPlanDay: Codable, Identifiable, Hashable {
@@ -673,9 +682,40 @@ struct TrainingPlanDay: Codable, Identifiable, Hashable {
         return nil
     }
 
-    var hasRun: Bool {
-        plannedRunMiles != nil
+    private var tasks: [String] {
+        text.lowercased().split(separator: "+").map { $0.trimmingCharacters(in: .whitespaces) }
     }
+
+    var plannedSwim: CrossTrainingPlan? {
+        CrossTrainingPlan(sport: .swim, tasks: tasks, details: details)
+    }
+
+    var plannedBike: CrossTrainingPlan? {
+        CrossTrainingPlan(sport: .bike, tasks: tasks, details: details)
+    }
+
+    var runIsOptional: Bool {
+        tasks.contains { $0.hasPrefix("optional ") && ($0.contains("run") || $0.contains("shakeout")) }
+    }
+
+    var liftIsOptional: Bool {
+        tasks.contains { $0.hasPrefix("optional ") && $0.contains("body lift") }
+    }
+
+    var hasRun: Bool {
+        plannedRunMiles != nil || tasks.contains("run") || tasks.contains("optional run")
+    }
+
+    var plannedRunMinutes: Int? {
+        guard let instruction = details.first(where: {
+            $0.lowercased().hasPrefix("transition run ") || $0.lowercased().hasPrefix("optional transition run ")
+        }) else { return nil }
+        return CrossTrainingPlan.minuteRange(in: instruction.lowercased())?.lowerBound
+    }
+
+    private static let mileagePattern = try? NSRegularExpression(
+        pattern: #"(?<![\d.])(\d{1,2}(?:\.\d{1,2})?)\s*(?:mile|miles|mi)\b"#
+    )
 
     var plannedRunMiles: Double? {
         // The lookbehind is load-bearing. With a plain `\b` the engine could
@@ -684,16 +724,16 @@ struct TrainingPlanDay: Codable, Identifiable, Hashable {
         // "120.5 miles" returned 5.0. That is worse than not parsing, because
         // the value looks reasonable and goes straight to the Watch as a
         // distance goal. Refusing to match makes it fail loudly instead.
-        let pattern = #"(?i)(?<![\d.])(\d{1,2}(?:\.\d{1,2})?)\s*(?:mile|miles|mi)\b"#
-        guard let regex = try? NSRegularExpression(pattern: pattern),
-              let match = regex.firstMatch(
-                in: text,
-                range: NSRange(text.startIndex..., in: text)
-              ),
-              let range = Range(match.range(at: 1), in: text) else {
-            return nil
+        for task in tasks {
+            guard task.firstMatch(of: /\b(?:ride|bike|swim|walk)\b/) == nil,
+                  let match = Self.mileagePattern?.firstMatch(
+                    in: task, range: NSRange(task.startIndex..., in: task)
+                  ),
+                  let range = Range(match.range(at: 1), in: task)
+            else { continue }
+            return Double(task[range])
         }
-        return Double(text[range])
+        return nil
     }
 
     var isRestOnly: Bool {

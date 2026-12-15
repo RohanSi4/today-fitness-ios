@@ -38,6 +38,8 @@ final class TodayWidgetRefresh {
     /// where the plan, the runs or the store come from, and a test can hand it a
     /// counter instead of HealthKit.
     private var publish: (@MainActor () -> Bool)?
+    private var refreshBeforeRetry: (@MainActor () async -> Void)?
+    private var retryTask: Task<Void, Never>?
 
     private var unlockObserver: (any NSObjectProtocol)?
     private var center: NotificationCenter = .default
@@ -48,9 +50,11 @@ final class TodayWidgetRefresh {
     func start(
         center: NotificationCenter = .default,
         unlockNotification: Notification.Name = UIApplication.protectedDataDidBecomeAvailableNotification,
+        refreshBeforeRetry: (@MainActor () async -> Void)? = nil,
         publish: @escaping @MainActor () -> Bool
     ) {
         self.publish = publish
+        self.refreshBeforeRetry = refreshBeforeRetry
         guard unlockObserver == nil else { return }
         self.center = center
         unlockObserver = center.addObserver(
@@ -59,7 +63,7 @@ final class TodayWidgetRefresh {
             queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.retryIfPending()
+                _ = self?.retryIfPending()
             }
         }
     }
@@ -73,9 +77,24 @@ final class TodayWidgetRefresh {
     /// The unlock hook. Deliberately a no-op when nothing is owed: an unlock is a
     /// frequent event and a widget reload is a budgeted one, so this must not
     /// spend a refresh restating a Lock Screen that is already correct.
-    func retryIfPending() {
-        guard isPending else { return }
-        run()
+    @discardableResult
+    func retryIfPending() -> Task<Void, Never>? {
+        guard isPending else { return nil }
+        guard let refreshBeforeRetry else {
+            run()
+            return nil
+        }
+        if let retryTask { return retryTask }
+        // Health data can be locked independently of the local archive. Read
+        // workouts again before a successful publish clears the retry flag.
+        let task = Task { [weak self] in
+            await refreshBeforeRetry()
+            guard let self, !Task.isCancelled else { return }
+            self.retryTask = nil
+            if self.isPending { self.run() }
+        }
+        retryTask = task
+        return task
     }
 
     /// Only for the foreground path, which has just published from a store it
@@ -92,6 +111,9 @@ final class TodayWidgetRefresh {
         guard let unlockObserver else { return }
         center.removeObserver(unlockObserver)
         self.unlockObserver = nil
+        retryTask?.cancel()
+        retryTask = nil
+        refreshBeforeRetry = nil
         publish = nil
     }
 }
