@@ -200,18 +200,7 @@ struct PostRunDashboard: View {
         }
         .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            LinearGradient(
-                colors: [TodayPalette.accent.opacity(0.16), Color.green.opacity(0.08)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .stroke(TodayPalette.accent.opacity(0.18), lineWidth: 1)
-        }
+        .todayCard()
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("post-run-dashboard")
     }

@@ -264,15 +264,7 @@ struct ResearchLibraryView: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(20)
-        .background(
-            LinearGradient(
-                colors: [Color(red: 0.05, green: 0.22, blue: 0.15), TodayPalette.accent],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 26, style: .continuous)
-        )
-        .shadow(color: TodayPalette.accent.opacity(0.16), radius: 18, y: 9)
+        .background(TodayPalette.hero, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var heuristicNote: some View {

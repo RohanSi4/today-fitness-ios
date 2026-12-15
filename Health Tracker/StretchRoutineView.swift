@@ -188,13 +188,7 @@ struct StretchArtwork: View {
             .scaledToFit()
             .frame(maxWidth: .infinity)
             .frame(height: height)
-            .background(
-                LinearGradient(
-                    colors: [TodayPalette.accent.opacity(0.07), TodayPalette.warm.opacity(0.07)],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
+            .background(Color(.tertiarySystemFill))
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .accessibilityHidden(true)
     }

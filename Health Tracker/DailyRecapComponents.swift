@@ -21,7 +21,7 @@ struct RecapSourceBanner: View {
     var body: some View {
         if case .sample(let reason) = source {
             HStack(alignment: .top, spacing: 10) {
-                Image(systemName: "sparkles")
+                Image(systemName: "info.circle")
                     .foregroundStyle(RecapPalette.accent)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Sample data")
@@ -81,15 +81,7 @@ struct RecapHeroCard: View {
             }
         }
         .padding(22)
-        .background(
-            LinearGradient(
-                colors: [Color.indigo, Color.blue.opacity(0.82)],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            ),
-            in: RoundedRectangle(cornerRadius: 26, style: .continuous)
-        )
-        .shadow(color: Color.indigo.opacity(0.18), radius: 18, y: 9)
+        .background(TodayPalette.hero, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
 
     private var heroSummary: some View {
