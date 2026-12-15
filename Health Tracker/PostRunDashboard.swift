@@ -5,6 +5,7 @@ enum PlanInstructionKind: Equatable {
     case run
     case lift
     case swim
+    case bike
     case other
 }
 
@@ -13,22 +14,36 @@ extension TrainingPlanDay {
         taskComponents.contains { $0.localizedCaseInsensitiveContains("swim") }
     }
 
-    func remainingTasks(runCompleted: Bool, liftCompleted: Bool) -> [String] {
+    func remainingTasks(
+        runCompleted: Bool,
+        liftCompleted: Bool,
+        swimCompleted: Bool = false,
+        bikeCompleted: Bool = false
+    ) -> [String] {
         taskComponents.filter { task in
             switch taskKind(task) {
             case .run: !runCompleted
             case .lift: !liftCompleted
-            case .swim, .other: true
+            case .swim: !swimCompleted
+            case .bike: !bikeCompleted
+            case .other: true
             }
         }
     }
 
-    func remainingDetails(runCompleted: Bool, liftCompleted: Bool) -> [String] {
+    func remainingDetails(
+        runCompleted: Bool,
+        liftCompleted: Bool,
+        swimCompleted: Bool = false,
+        bikeCompleted: Bool = false
+    ) -> [String] {
         details.filter { detail in
             switch instructionKind(detail) {
             case .run: !runCompleted
             case .lift: !liftCompleted
-            case .swim, .other: true
+            case .swim: !swimCompleted
+            case .bike: !bikeCompleted
+            case .other: true
             }
         }
     }
@@ -38,6 +53,7 @@ extension TrainingPlanDay {
         case .run: "run"
         case .lift: "lift"
         case .swim: "swim"
+        case .bike: "ride"
         case .other: task
         }
     }
@@ -53,6 +69,8 @@ extension TrainingPlanDay {
         if value.contains("run") { return .run }
         if value.contains("body lift") { return .lift }
         if value.contains("swim") { return .swim }
+        // After run, so "strides" on a run day is never read as a ride.
+        if value.contains("bike") || value.contains("ride") { return .bike }
         return .other
     }
 
@@ -64,8 +82,11 @@ extension TrainingPlanDay {
         let liftPrefixes = ["complete upper", "complete lower", "skip ", "emphasise ", "circuit:"]
         if liftPrefixes.contains(where: value.hasPrefix) { return .lift }
 
-        let swimPrefixes = ["swim", "count strokes:", "breathe bilaterally"]
+        let swimPrefixes = ["swim", "optional swim", "count strokes:", "breathe bilaterally"]
         if swimPrefixes.contains(where: value.hasPrefix) { return .swim }
+
+        let bikePrefixes = ["bike ", "ride ", "optional bike ", "optional ride "]
+        if bikePrefixes.contains(where: value.hasPrefix) { return .bike }
 
         let runPrefixes = [
             "keep ", "this is a hard session", "target ", "run ", "route ",

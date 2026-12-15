@@ -223,9 +223,9 @@ struct InsightsView: View {
             HStack(spacing: 14) {
                 Image(systemName: "scope")
                     .font(.title2)
-                    .foregroundStyle(TodayPalette.muscle)
+                    .foregroundStyle(TodayPalette.strength)
                     .frame(width: 40, height: 40)
-                    .background(TodayPalette.muscle.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                    .background(TodayPalette.strength.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Hypertrophy plan").font(.headline)
                     Text("Low-fatigue Upper / Lower with movement-specific 5–20 rep targets")

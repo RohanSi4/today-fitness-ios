@@ -189,13 +189,12 @@ struct TrainingPulseCard: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text("ESTIMATED")
-                .font(.caption2.weight(.bold))
-                .tracking(0.7)
-                .foregroundStyle(TodayPalette.muscle)
+            Text("Estimated")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.secondary)
                 .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(TodayPalette.muscle.opacity(0.09), in: Capsule())
+                .padding(.vertical, 4)
+                .background(Color(.tertiarySystemFill), in: Capsule())
         }
     }
 

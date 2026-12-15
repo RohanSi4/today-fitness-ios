@@ -46,6 +46,21 @@ struct CrossTrainingTests {
         #expect(plan("rest", ["Skip the swim."]).days[0].plannedSwim == nil)
     }
 
+    @Test func aFinishedSwimOrRideLeavesTheTodayCardsTaskList() {
+        let day = plan("Swim + Bike ride + 4 mile run with strides", [
+            "Swim 35 minutes.", "Ride 45 minutes in Zone 2.", "Run 4 miles easy."
+        ]).days[0]
+        #expect(day.remainingTasks(runCompleted: false, liftCompleted: false).count == 3)
+        let afterSwim = day.remainingTasks(runCompleted: false, liftCompleted: false, swimCompleted: true)
+        #expect(afterSwim == ["Bike ride", "4 mile run with strides"])
+        #expect(day.remainingDetails(runCompleted: false, liftCompleted: false, swimCompleted: true, bikeCompleted: true)
+            == ["Run 4 miles easy."])
+        // A run with strides is still a run, never a ride.
+        #expect(day.remainingTasks(runCompleted: true, liftCompleted: false, bikeCompleted: true).isEmpty == false)
+        #expect(day.remainingTasks(runCompleted: true, liftCompleted: false, swimCompleted: true, bikeCompleted: true).isEmpty)
+        #expect(day.shortTaskName("Bike ride") == "ride")
+    }
+
     @Test func aRecordedSwimDoesNotDismissTheRideOrCountAsRunning() throws {
         let prescription = plan("swim + bike ride", ["Swim 40 minutes.", "Ride 45 minutes in Zone 2."])
         let swim = workout(.swim, minutes: 38, meters: 1_200)

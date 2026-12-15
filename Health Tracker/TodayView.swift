@@ -206,6 +206,7 @@ struct TodayView: View {
                         store: store,
                         plan: planService.plan,
                         runs: runService.workouts,
+                        crossTraining: runService.crossTraining,
                         catalog: catalog
                     ) {
                         await liveActivity.present(state)
@@ -215,7 +216,7 @@ struct TodayView: View {
                 HStack {
                     Label(
                         liveActivity.isPresented ? "On Lock Screen" : "Pin today to Lock Screen",
-                        systemImage: liveActivity.isPresented ? "checkmark.iphone" : "iphone"
+                        systemImage: liveActivity.isPresented ? "lock.fill" : "lock"
                     )
                     Spacer()
                     if liveActivity.isUpdating {
@@ -290,7 +291,9 @@ struct TodayView: View {
         guard let day else { return "Nothing planned · start any workout below" }
         let remaining = day.remainingTasks(
             runCompleted: todayProgress?.runCompleted == true,
-            liftCompleted: todayProgress?.liftCompleted == true
+            liftCompleted: todayProgress?.liftCompleted == true,
+            swimCompleted: todayProgress?.swimCompleted == true,
+            bikeCompleted: todayProgress?.bikeCompleted == true
         ).map(day.shortTaskName)
         if !remaining.isEmpty {
             return "\(remaining.formatted(.list(type: .and))) still to do".capitalizedFirst
@@ -366,11 +369,15 @@ struct TodayView: View {
            progress.runCompleted || day?.plannedRunMiles == nil {
             let remainingTasks = day?.remainingTasks(
                 runCompleted: true,
-                liftCompleted: progress.liftCompleted
+                liftCompleted: progress.liftCompleted,
+                swimCompleted: progress.swimCompleted,
+                bikeCompleted: progress.bikeCompleted
             ) ?? []
             let remainingDetails = day?.remainingDetails(
                 runCompleted: true,
-                liftCompleted: progress.liftCompleted
+                liftCompleted: progress.liftCompleted,
+                swimCompleted: progress.swimCompleted,
+                bikeCompleted: progress.bikeCompleted
             ) ?? []
             PostRunDashboard(
                 run: run,
@@ -391,7 +398,7 @@ struct TodayView: View {
     private var planCard: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Label("Your plan", systemImage: "figure.run")
+                Label("Your plan", systemImage: planSymbol)
                     .font(.headline)
                 Spacer()
                 if planService.isLoading {
@@ -404,11 +411,15 @@ struct TodayView: View {
                 let liftCompleted = todayProgress?.liftCompleted == true
                 let remainingTasks = day.remainingTasks(
                     runCompleted: runCompleted,
-                    liftCompleted: liftCompleted
+                    liftCompleted: liftCompleted,
+                    swimCompleted: todayProgress?.swimCompleted == true,
+                    bikeCompleted: todayProgress?.bikeCompleted == true
                 )
                 let remainingDetails = day.remainingDetails(
                     runCompleted: runCompleted,
-                    liftCompleted: liftCompleted
+                    liftCompleted: liftCompleted,
+                    swimCompleted: todayProgress?.swimCompleted == true,
+                    bikeCompleted: todayProgress?.bikeCompleted == true
                 )
 
                 Text(remainingTasks.isEmpty ? "Done for the day" : remainingTasks.joined(separator: " + ").capitalizedFirst)
@@ -495,9 +506,22 @@ struct TodayView: View {
         }
     }
 
+    /// The lead sport of today's plan, so a swim day does not show a runner.
+    private var planSymbol: String {
+        guard let day, todayProgress?.hasRun != true else { return "figure.run" }
+        if day.plannedSwim != nil { return CrossTrainingSport.swim.symbol }
+        if day.plannedBike != nil { return CrossTrainingSport.bike.symbol }
+        if day.workoutKind != nil { return "dumbbell.fill" }
+        return "figure.run"
+    }
+
     private func completionSummary(_ day: WeeklyDaySnapshot) -> String {
         var values: [String] = []
         if let run = day.run { values.append(runSummary(run)) }
+        for workout in [day.swim, day.bike].compactMap({ $0 }) {
+            let minutes = Int((workout.duration / 60).rounded())
+            values.append([workout.sport.title, workout.distanceLabel, "\(minutes)m"].compactMap { $0 }.joined(separator: " "))
+        }
         if let lift = day.lift {
             let sets = lift.completedSetCount
             values.append("\(sets) working \(sets == 1 ? "set" : "sets")")
