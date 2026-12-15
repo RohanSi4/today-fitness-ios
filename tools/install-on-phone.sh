@@ -27,7 +27,10 @@ cd "$(dirname "$0")/.."
 DEVICE=$(xcrun devicectl list devices 2>/dev/null \
   | grep iPhone | grep -E 'available|connected' | grep -v unavailable \
   | grep -oE '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}|[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}' \
-  | head -1)
+  | head -1) || true
+# `|| true` is load-bearing: with pipefail, a grep that matches nothing fails the
+# assignment and `set -e` exits silently with status 1, skipping the
+# instructions below — exactly when they are needed.
 
 if [ -z "$DEVICE" ]; then
   echo "No iPhone available." >&2
