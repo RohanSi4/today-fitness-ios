@@ -1,6 +1,6 @@
 # Today — iOS training app
 
-Private SwiftUI app. Pairs with the marathon coach in `../marathon-prep-bot` (it
+Private SwiftUI app. Pairs with the triathlon coach in `../triathlon-prep-bot` (it
 publishes the weekly plan; this app displays it and syncs strength + body weight back).
 
 ## The naming trap — read this first

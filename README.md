@@ -217,7 +217,7 @@ To add the daily widget, hold the iPhone Lock Screen, tap **Customize**, choose
 version shows the most context. The inline version fits above the clock, and the small
 version is also available on the Home Screen.
 
-To connect the private coach, run `npm run pair:today` from the Marathon Prep Bot
+To connect the private coach, run `npm run pair:today` from the Triathlon Prep Bot
 repo. Add the generated read and write transport tokens to Vercel, then paste the
 pairing code into **Insights > Coach sync**. The encryption key is never
 added to the website environment.
